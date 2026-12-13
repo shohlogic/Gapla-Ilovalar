@@ -1508,6 +1508,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// blishi kerak»): the translator inside the keyboard (GaplaTarjimon.swift). Non-nil while it is open: the keys, the
   /// clipboard and dictation then write into this text instead of the field.
   private var translatorText: String?
+  /// G85: where the caret stands in `translatorText`, a count of characters from the start. The keys, the clipboard
+  /// and dictation write here; ⌫ deletes before it; a tap in the text or the space bar held and slid moves it.
+  private var translatorCursor = 0
   private var translatorViewsInstalled = false
   private lazy var translatorPanel = GaplaTarjimonPanel(
     accent: Palette.accentTint,
@@ -2008,17 +2011,28 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   // text cursor, as on Apple's keyboard. Every `spaceCursorStep` points of travel moves the
   // cursor one character; the held press cancels the space it would otherwise type.
   private static let spaceCursorStep: CGFloat = 9
+  // G86 (owner 2026-12-13: «kursor faqat ong va chapga ishlayapti, tepa pastga ishlamayapti»): up and down move the
+  // cursor a line — GaplaKursorQatori.glideLines, with the numbers of Gapla's Android keyboard.
+  private enum SpaceCursorAxis { case sideways, vertical }
   private var spaceCursorLastX: CGFloat = 0
+  private var spaceCursorStart = CGPoint.zero
+  private var spaceCursorAxis: SpaceCursorAxis?
+  /// Lines taken in this glide: negative up, positive down.
+  private var spaceCursorLines = 0
   private var spaceCursorActive = false
 
   @objc private func handleSpaceLongPress(_ gesture: UILongPressGestureRecognizer) {
-    let x = gesture.location(in: view).x
+    let point = gesture.location(in: view)
+    let x = point.x
     switch gesture.state {
     case .began:
-      // G56: the translator's line has no cursor to move. G73: nor has the clipboard search's.
-      if isTranslatorOpen || isClipboardSearchOpen { return }
+      // G73: the clipboard search's line has no cursor to move. G85: the translator's has one of its own.
+      if isClipboardSearchOpen { return }
       spaceCursorActive = true
       spaceCursorLastX = x
+      spaceCursorStart = point
+      spaceCursorAxis = nil
+      spaceCursorLines = 0
       // The cursor leaves the word: it no longer counts as typed here.
       tavsiyaTypedWord = ""
       tavsiyaLastCounted = nil
@@ -2026,21 +2040,64 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       setSpaceCursorMode(true)
     case .changed:
       guard spaceCursorActive else { return }
+      let dx = x - spaceCursorStart.x
+      let dy = point.y - spaceCursorStart.y
+      if spaceCursorAxis == nil, max(abs(dx), abs(dy)) >= Self.spaceCursorStep {
+        spaceCursorAxis = abs(dx) >= abs(dy) ? .sideways : .vertical
+      }
       let steps = Int((x - spaceCursorLastX) / Self.spaceCursorStep)
       if steps != 0 {
-        textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+        if isTranslatorOpen {
+          moveTranslatorCursor(to: translatorCursor + steps)
+        } else {
+          textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+        }
         spaceCursorLastX += CGFloat(steps) * Self.spaceCursorStep
+      }
+      let lines = GaplaKursorQatori.glideLines(travel: dy, sideways: spaceCursorAxis == .sideways, taken: spaceCursorLines)
+      if lines != spaceCursorLines {
+        moveCursorLines(lines - spaceCursorLines)
+        spaceCursorLines = lines
       }
     case .ended, .cancelled, .failed:
       guard spaceCursorActive else { return }
       spaceCursorActive = false
       (gesture.view as? KeyButton)?.isLongPressed = false
       setSpaceCursorMode(false)
-      syncShiftWithContextIfNeeded()
-      refreshAfterEdit()
+      // The field's text did not change under the translator: its shift and suggestions stay.
+      if !isTranslatorOpen {
+        syncShiftWithContextIfNeeded()
+        refreshAfterEdit()
+      }
     default:
       break
     }
+  }
+
+  /// G86: the cursor `lines` lines up (negative) or down. In the translator straight above or below it, as its text
+  /// is laid out. In the app's field the keyboard sees only the text around the cursor, not how the field wraps it
+  /// (iOS gives a keyboard nothing but a move by characters): a line break is exact, a long paragraph is cut into
+  /// lines by an estimate of how many letters fit across the field.
+  private func moveCursorLines(_ lines: Int) {
+    if isTranslatorOpen {
+      if let index = translatorPanel.cursorIndex(movingLines: lines) { moveTranslatorCursor(to: index) }
+      return
+    }
+    let offset = GaplaKursorQatori.offset(
+      before: textDocumentProxy.documentContextBeforeInput ?? "",
+      after: textDocumentProxy.documentContextAfterInput ?? "",
+      lines: lines,
+      lineLength: estimatedFieldLineLength
+    )
+    if let offset { textDocumentProxy.adjustTextPosition(byCharacterOffset: offset) }
+  }
+
+  /// G86: about how many letters fit across the app's field — the keyboard's width less the margins and buttons
+  /// around a usual message field, over an average letter of the 17 pt system font most fields use. An estimate.
+  private var estimatedFieldLineLength: Int {
+    let sample = "salom dunyo qalaysiz yaxshimisiz" as NSString
+    let letter = sample.size(withAttributes: [.font: UIFont.systemFont(ofSize: 17)]).width / CGFloat(sample.length)
+    return max(10, Int((view.bounds.width - 80) / letter))
   }
 
   /// Dims the keys while the space bar steers the cursor, as Apple's keyboard blanks them.
@@ -2138,7 +2195,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // G56: a line break in the translator's text, whatever the field allows.
     if isTranslatorOpen {
       playKeyClick()
-      appendToTranslator("\n")
+      insertIntoTranslator("\n")
       return
     }
     // Greyed: Apple's does nothing. Asked fresh, as hasText may have changed since the redraw.
@@ -3104,7 +3161,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     // G56: while the translator is open the keys type into its text, not the field.
     if isTranslatorOpen {
-      appendToTranslator(text)
+      insertIntoTranslator(text)
       return
     }
     textDocumentProxy.insertText(text)
@@ -3330,7 +3387,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     panel.onClose = { [weak self] in self?.closeTranslator() }
     panel.onTranslate = { [weak self] in self?.runTranslation() }
     panel.onPaste = { [weak self] in self?.pasteIntoTranslator() }
-    panel.onClear = { [weak self] in self?.setTranslatorText("") }
+    panel.onClear = { [weak self] in self?.setTranslatorText("", cursor: 0) }
+    panel.onMoveCursor = { [weak self] index in self?.moveTranslatorCursor(to: index) }
     // The results view plays its own clicks.
     results.onKeyClick = { [weak self] in self?.playKeyClick() }
     results.onEdit = { [weak self] in self?.showTranslatorResults(false) }
@@ -3348,6 +3406,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     installTranslatorViewsIfNeeded()
     if layoutMode != .letters { returnToLetters() }
     translatorText = ""
+    translatorCursor = 0
     // G67: every opening starts at O'zbekcha → Русский, with an empty text.
     translatorPanel.reset()
     translatorPanel.isHidden = false
@@ -3386,10 +3445,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  private func setTranslatorText(_ value: String) {
+  private func setTranslatorText(_ value: String, cursor: Int) {
     guard isTranslatorOpen else { return }
     translatorText = value
-    translatorPanel.setText(value)
+    translatorCursor = max(0, min(cursor, value.count))
+    translatorPanel.setText(value, cursor: translatorCursor)
     // G65: emptying the text drops the old translation; a new one comes only from the button.
     if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       translatorClient.cancel()
@@ -3398,32 +3458,35 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// Text from a key, the clipboard or dictation, added at the end — the line has no cursor of its own.
-  private func appendToTranslator(_ piece: String, spaced: Bool = false) {
-    guard var text = translatorText, !piece.isEmpty else { return }
-    if spaced, let last = text.last, !last.isWhitespace, !piece.hasPrefix(" "), !piece.hasPrefix("\n") {
-      text += " "
-    }
-    setTranslatorText(text + piece)
+  /// G85: the caret moves — a tap in the text, or the space bar held and slid — and the text stays as it is.
+  private func moveTranslatorCursor(to index: Int) {
+    guard let text = translatorText else { return }
+    let clamped = max(0, min(index, text.count))
+    guard clamped != translatorCursor else { return }
+    translatorCursor = clamped
+    translatorPanel.setText(text, cursor: clamped)
   }
 
+  /// Text from a key, the clipboard or dictation, written at the caret (G85; before it, always at the end).
+  private func insertIntoTranslator(_ piece: String, spaced: Bool = false) {
+    guard let text = translatorText, !piece.isEmpty else { return }
+    let edit = GaplaTarjimonTahrir.insert(piece, into: text, at: translatorCursor, spaced: spaced)
+    setTranslatorText(edit.text, cursor: edit.cursor)
+  }
+
+  /// ⌫ deletes before the caret: a character, or (held long) the word before it.
   private func deleteFromTranslator(word: Bool) {
-    guard var text = translatorText, !text.isEmpty else { return }
-    if word {
-      while let last = text.last, last.isWhitespace || last.isPunctuation { text.removeLast() }
-      while let last = text.last, !(last.isWhitespace || last.isPunctuation) { text.removeLast() }
-    } else {
-      text.removeLast()
-    }
-    setTranslatorText(text)
+    guard let text = translatorText,
+          let edit = GaplaTarjimonTahrir.delete(from: text, at: translatorCursor, word: word) else { return }
+    setTranslatorText(edit.text, cursor: edit.cursor)
   }
 
   private func pasteIntoTranslator() {
     guard let copied = UIPasteboard.general.string, !copied.isEmpty else {
-      translatorPanel.setText(translatorText ?? "")
+      translatorPanel.setText(translatorText ?? "", cursor: translatorCursor)
       return
     }
-    appendToTranslator(copied, spaced: true)
+    insertIntoTranslator(copied, spaced: true)
   }
 
   /// Only from the «Tarjima» button (G65): typing, a language tap, a paste or dictation never translate.
@@ -5900,7 +5963,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     // G56: dictation while the translator is open fills its text.
     if isTranslatorOpen {
-      appendToTranslator(text, spaced: true)
+      insertIntoTranslator(text, spaced: true)
       return
     }
     // Gapla (G41): dictated text is not counted here — the server learns it itself.
@@ -7581,4 +7644,85 @@ private struct KeyboardHandoffProvider {
 
 extension KeyboardViewController: UIInputViewAudioFeedback {
   var enableInputClicksWhenVisible: Bool { true }
+}
+
+/// G86: the cursor's move one or more lines up or down in text the keyboard only sees as letters, in UTF-16 units as
+/// `adjustTextPosition(byCharacterOffset:)` counts them. Lines are the text's own line breaks, and a paragraph longer
+/// than `lineLength` is wrapped at its spaces the way a field would. The column is kept, or the line's end when the
+/// line is shorter; past the first line the start, past the last the end. Nil when the cursor would not move.
+enum GaplaKursorQatori {
+  private struct Line {
+    let start: Int
+    let end: Int
+    /// Wrapped, not broken: its end is the next line's start, so the cursor stops one short of it.
+    let wrapped: Bool
+  }
+
+  /// The numbers of Gapla's Android keyboard (SpaceGlide.kt, issues #364 and #428): a line per 24 pt of finger;
+  /// a glide that set out sideways needs 48 pt for its first line, so a thumb's arc doesn't jump a line; a line once
+  /// taken is given back only 12 pt past its boundary, so a tremor doesn't toggle it.
+  static let lineTravel: CGFloat = 24
+  static let sidewaysFirstLineTravel: CGFloat = 48
+  static let returnSlack: CGFloat = 12
+
+  /// How many lines a vertical travel of `dy` points (negative up) is worth in a glide that has `taken` lines so far.
+  static func glideLines(travel dy: CGFloat, sideways: Bool, taken: Int) -> Int {
+    let first = sideways ? sidewaysFirstLineTravel : lineTravel
+    func boundary(_ line: Int) -> CGFloat { first + CGFloat(line - 1) * lineTravel }
+    let distance = abs(dy)
+    var count = 0
+    while distance >= boundary(count + 1) { count += 1 }
+    // The way back: a line already taken in this direction stays until the finger is clearly past its boundary.
+    let held = abs(taken)
+    if count < held, (dy < 0) == (taken < 0), distance > boundary(held) - returnSlack {
+      count = held
+    }
+    return dy < 0 ? -count : count
+  }
+
+  static func offset(before: String, after: String, lines: Int, lineLength: Int) -> Int? {
+    guard lines != 0 else { return nil }
+    let text = Array((before + after).utf16)
+    let cursor = before.utf16.count
+    let all = layout(text, lineLength: max(lineLength, 4))
+    guard let current = all.lastIndex(where: { $0.start <= cursor }) else { return nil }
+    let target = current + lines
+    let landing: Int
+    if target < 0 {
+      // Past the first line: the start, as an arrow key goes (and the translator, and Gapla's Android keyboard).
+      landing = 0
+    } else if target >= all.count {
+      landing = text.count
+    } else {
+      let column = cursor - all[current].start
+      let line = all[target]
+      let room = line.end - line.start - (line.wrapped ? 1 : 0)
+      landing = line.start + min(column, max(room, 0))
+    }
+    return landing == cursor ? nil : landing - cursor
+  }
+
+  private static func layout(_ text: [UInt16], lineLength: Int) -> [Line] {
+    let newline: UInt16 = 10
+    let space: UInt16 = 32
+    var lines: [Line] = []
+    var paragraphStart = 0
+    var index = 0
+    while index <= text.count {
+      if index == text.count || text[index] == newline {
+        var start = paragraphStart
+        while index - start > lineLength {
+          var cut = start + lineLength
+          while cut > start, text[cut] != space { cut -= 1 }
+          let end = cut > start ? cut + 1 : start + lineLength
+          lines.append(Line(start: start, end: end, wrapped: true))
+          start = end
+        }
+        lines.append(Line(start: start, end: index, wrapped: false))
+        paragraphStart = index + 1
+      }
+      index += 1
+    }
+    return lines
+  }
 }

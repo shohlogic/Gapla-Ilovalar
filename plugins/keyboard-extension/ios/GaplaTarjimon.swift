@@ -156,6 +156,45 @@ struct GaplaTarjimonError: LocalizedError {
   var errorDescription: String? { GaplaTarjimonClient.message(forStatus: status) }
 }
 
+/// G85: writing and deleting at the caret, apart from the views, so the Mac render can check it. The caret is a count
+/// of characters from the start of the text.
+enum GaplaTarjimonTahrir {
+  /// `piece` written at the caret, the caret after it. A pasted or dictated piece (`spaced`) gets a space on a side
+  /// where it would otherwise touch a word.
+  static func insert(_ piece: String, into text: String, at cursor: Int, spaced: Bool) -> (text: String, cursor: Int) {
+    let characters = Array(text)
+    let at = max(0, min(cursor, characters.count))
+    var insert = piece
+    if spaced {
+      if at > 0, !characters[at - 1].isWhitespace, !piece.hasPrefix(" "), !piece.hasPrefix("\n") {
+        insert = " " + insert
+      }
+      if at < characters.count, !(characters[at].isWhitespace || characters[at].isPunctuation),
+         let last = insert.last, !last.isWhitespace {
+        insert += " "
+      }
+    }
+    let before = String(characters[..<at]) + insert
+    return (before + String(characters[at...]), before.count)
+  }
+
+  /// One character before the caret, or (`word`) the word before it with the spaces and marks after that word; nil
+  /// when the caret stands at the start.
+  static func delete(from text: String, at cursor: Int, word: Bool) -> (text: String, cursor: Int)? {
+    var characters = Array(text)
+    let end = max(0, min(cursor, characters.count))
+    guard end > 0 else { return nil }
+    var start = end - 1
+    if word {
+      start = end
+      while start > 0, characters[start - 1].isWhitespace || characters[start - 1].isPunctuation { start -= 1 }
+      while start > 0, !(characters[start - 1].isWhitespace || characters[start - 1].isPunctuation) { start -= 1 }
+    }
+    characters.removeSubrange(start..<end)
+    return (String(characters), start)
+  }
+}
+
 /// The panel above the keys. G74, part 2 (owner 2026-11-24: «qoyish tugmasi bunchalik katta bolmasin, til tanlash
 /// uchun berilgan joy juda katta ekan, shularni orniga matn kiritadigan joyni kattalashtirish kerak, qolganlarini
 /// maksimal kichraytirish kerak»; then «til tanlovini ham kichkina qilib "tarjima" "qo'yish" tugmasini qatoriga
@@ -171,6 +210,8 @@ final class GaplaTarjimonPanel: UIView {
   var onPaste: (() -> Void)?
   var onClear: (() -> Void)?
   var onKeyClick: (() -> Void)?
+  /// G85: a tap in the text asks the caret to stand at this character (a count from the start).
+  var onMoveCursor: ((Int) -> Void)?
 
   private(set) var source: GaplaTarjimonTil = .uz
   private(set) var target: GaplaTarjimonTil = .ru
@@ -185,12 +226,23 @@ final class GaplaTarjimonPanel: UIView {
   private let targetButton = UIButton(type: .custom)
   private let swapButton = UIButton(type: .system)
   private let inputBox = UIView()
-  private let textLabel = UILabel()
+  /// G85 (owner 2026-12-13: «iosda tarjima oynasida edit qila olmayapman, yozganlarimni faqat delete qila olyapman,
+  /// lekin kursorni istalgancha harakat ettira olmayapman»): the text in a view that scrolls and maps a tap to a
+  /// character, with a caret of its own. Not editable: the keyboard's own keys write here, never a system keyboard.
+  private let textView = UITextView()
+  private let caret = UIView()
+  private static let textFont = UIFont.systemFont(ofSize: 16)
   private let clearButton = UIButton(type: .system)
   private let pasteButton = UIButton(type: .system)
   private let translateButton = UIButton(type: .custom)
   private let spinner = UIActivityIndicatorView(style: .medium)
   private var text = ""
+  /// Where the caret stands: a count of characters from the start of `text`.
+  private var cursor = 0
+  /// Where each character of `text` starts in what is shown (UTF-16), and the end as the last item: a line break
+  /// shows as « ↵ », so the two differ.
+  private var displayOffsets = [0]
+  private var needsCaretScroll = false
   private var busy = false
 
   init(accent: UIColor, fill: UIColor, keyBackground: UIColor, textColor: UIColor) {
@@ -215,12 +267,28 @@ final class GaplaTarjimonPanel: UIView {
     inputBox.layer.cornerRadius = 12
     addSubview(inputBox)
 
-    // Up to five lines, the end kept in sight: a long text is cut in the middle, the caret's end stays.
-    textLabel.translatesAutoresizingMaskIntoConstraints = false
-    textLabel.numberOfLines = 5
-    textLabel.lineBreakMode = .byTruncatingHead
-    textLabel.font = UIFont.systemFont(ofSize: 16)
-    inputBox.addSubview(textLabel)
+    // Five lines in sight, the caret's line kept in sight; a longer text scrolls under a finger.
+    textView.translatesAutoresizingMaskIntoConstraints = false
+    textView.isEditable = false
+    textView.isSelectable = false
+    textView.backgroundColor = .clear
+    textView.textContainerInset = .zero
+    textView.textContainer.lineFragmentPadding = 0
+    // No bar covers the text here: no safe-area inset pushing it down, no iOS 26 blur along its top and bottom
+    // (both showed in the Mac render, 2026-12-13).
+    textView.contentInsetAdjustmentBehavior = .never
+    if #available(iOS 26.0, *) {
+      textView.topEdgeEffect.isHidden = true
+      textView.bottomEdgeEffect.isHidden = true
+    }
+    textView.font = Self.textFont
+    textView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(textTapped(_:))))
+    inputBox.addSubview(textView)
+
+    caret.backgroundColor = accent
+    caret.layer.cornerRadius = 1
+    caret.isUserInteractionEnabled = false
+    textView.addSubview(caret)
 
     // «Qo'yish»: the word alone — the clipboard icon is the toolbar's «Bufer» button below.
     pasteButton.translatesAutoresizingMaskIntoConstraints = false
@@ -287,10 +355,10 @@ final class GaplaTarjimonPanel: UIView {
       inputBox.trailingAnchor.constraint(equalTo: trailingAnchor),
       inputBox.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
 
-      textLabel.topAnchor.constraint(equalTo: inputBox.topAnchor, constant: 8),
-      textLabel.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor, constant: 12),
-      textLabel.trailingAnchor.constraint(equalTo: inputBox.trailingAnchor, constant: -12),
-      textLabel.bottomAnchor.constraint(lessThanOrEqualTo: translateButton.topAnchor, constant: -2),
+      textView.topAnchor.constraint(equalTo: inputBox.topAnchor, constant: 8),
+      textView.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor, constant: 12),
+      textView.trailingAnchor.constraint(equalTo: inputBox.trailingAnchor, constant: -12),
+      textView.bottomAnchor.constraint(equalTo: translateButton.topAnchor, constant: -2),
 
       pasteButton.leadingAnchor.constraint(equalTo: inputBox.leadingAnchor, constant: 6),
       pasteButton.bottomAnchor.constraint(equalTo: inputBox.bottomAnchor, constant: -6),
@@ -338,14 +406,84 @@ final class GaplaTarjimonPanel: UIView {
     source = .uz
     target = .ru
     text = ""
+    cursor = 0
     busy = false
+    needsCaretScroll = true
     refresh()
   }
 
-  /// The text the keys have typed so far; shown with a caret at its end.
-  func setText(_ value: String) {
+  /// The text the keys have typed so far, and where the caret stands in it (G85; before it, always at the end).
+  func setText(_ value: String, cursor: Int) {
     text = value
+    self.cursor = max(0, min(cursor, value.count))
+    needsCaretScroll = true
     refresh()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    placeCaret()
+  }
+
+  /// The caret where the text view would draw its own, the text scrolled to it after an edit or a move.
+  private func placeCaret() {
+    textView.layoutIfNeeded()
+    let offset = displayOffsets[min(cursor, displayOffsets.count - 1)]
+    guard let position = textView.position(from: textView.beginningOfDocument, offset: offset) else { return }
+    let rect = textView.caretRect(for: position)
+    guard rect.minX.isFinite, rect.minY.isFinite, rect.height > 0 else { return }
+    let frame = CGRect(x: rect.minX, y: rect.minY, width: 2, height: rect.height)
+    if caret.frame != frame {
+      caret.frame = frame
+      restartBlink()
+    }
+    if needsCaretScroll {
+      needsCaretScroll = false
+      textView.scrollRectToVisible(frame.insetBy(dx: -2, dy: -4), animated: false)
+    }
+  }
+
+  /// Solid for half a second after every move, then blinking, as Apple's caret.
+  private func restartBlink() {
+    caret.layer.removeAnimation(forKey: "blink")
+    let blink = CABasicAnimation(keyPath: "opacity")
+    blink.fromValue = 1
+    blink.toValue = 0
+    blink.duration = 0.5
+    blink.autoreverses = true
+    blink.repeatCount = .infinity
+    blink.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+    blink.beginTime = CACurrentMediaTime() + 0.5
+    blink.fillMode = .backwards
+    caret.layer.add(blink, forKey: "blink")
+  }
+
+  /// G85: the caret goes to the character boundary nearest the tap; a tap inside « ↵ » lands before or after it.
+  @objc private func textTapped(_ gesture: UITapGestureRecognizer) {
+    guard !text.isEmpty, let index = characterIndex(near: gesture.location(in: textView)) else { return }
+    onMoveCursor?(index)
+  }
+
+  /// G86: where the caret lands `lines` lines up (negative) or down — straight above or below it, as the text is
+  /// laid out here; past the first line the start, past the last the end. Nil when it would not move.
+  func cursorIndex(movingLines lines: Int) -> Int? {
+    guard !text.isEmpty, lines != 0 else { return nil }
+    placeCaret()
+    let frame = caret.frame
+    let point = CGPoint(x: frame.minX, y: frame.midY + CGFloat(lines) * frame.height)
+    guard let index = characterIndex(near: point), index != cursor else { return nil }
+    return index
+  }
+
+  /// The character boundary of `text` nearest a point in the text view.
+  private func characterIndex(near point: CGPoint) -> Int? {
+    guard let position = textView.closestPosition(to: point) else { return nil }
+    let offset = textView.offset(from: textView.beginningOfDocument, to: position)
+    var nearest = 0
+    for (index, start) in displayOffsets.enumerated() where abs(start - offset) < abs(displayOffsets[nearest] - offset) {
+      nearest = index
+    }
+    return nearest
   }
 
   func setBusy(_ value: Bool) {
@@ -411,21 +549,30 @@ final class GaplaTarjimonPanel: UIView {
     sourceButton.accessibilityLabel = "Qaysi tildan: \(source.name)"
     targetButton.accessibilityLabel = "Qaysi tilga: \(target.name)"
 
-    let shown = NSMutableAttributedString()
+    // The caret is a view of its own (placeCaret), so nothing is added to the text; an empty text shows the hint with
+    // the caret before it.
+    var offsets = [0]
+    let shown: NSAttributedString
     if text.isEmpty {
-      shown.append(NSAttributedString(
+      shown = NSAttributedString(
         string: "Yozing, qo'ying yoki ayting",
-        attributes: [.foregroundColor: UIColor.placeholderText]
-      ))
+        attributes: [.font: Self.textFont, .foregroundColor: UIColor.placeholderText]
+      )
     } else {
       // One line for a line break, so both lines stay useful.
-      shown.append(NSAttributedString(
-        string: text.replacingOccurrences(of: "\n", with: " ↵ "),
-        attributes: [.foregroundColor: textColor]
-      ))
+      var display = ""
+      offsets = []
+      for character in text {
+        offsets.append(display.utf16.count)
+        display += character.isNewline ? " ↵ " : String(character)
+      }
+      offsets.append(display.utf16.count)
+      shown = NSAttributedString(string: display, attributes: [.font: Self.textFont, .foregroundColor: textColor])
     }
-    shown.append(NSAttributedString(string: "|", attributes: [.foregroundColor: accent]))
-    textLabel.attributedText = shown
+    displayOffsets = offsets
+    textView.attributedText = shown
+    textView.accessibilityValue = text.isEmpty ? nil : text
+    setNeedsLayout()
     clearButton.isHidden = text.isEmpty
 
     // G65: off on an empty text, a spinner in place of the word while it works. The visible word is short

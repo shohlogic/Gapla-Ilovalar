@@ -622,7 +622,8 @@ final class GaplaClipboardPanel: UIView, UITableViewDelegate {
     clearButton.translatesAutoresizingMaskIntoConstraints = false
     inputBox.addSubview(clearButton)
 
-    // The translator's ✕ (GaplaTarjimonPanel): a 44 pt circle.
+    // ✕ closes the search: a 44 pt circle, as the translator's ✕ was until its compact panel (G74, 2026-11-24), which
+    // closes with 文A instead.
     closeButton.setImage(
       UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
       for: .normal
